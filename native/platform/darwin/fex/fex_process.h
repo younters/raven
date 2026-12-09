@@ -72,6 +72,7 @@ public:
 	uint64_t unix_call_gate() const;
 	raven_control *darwin_control() const;
 	uint64_t load_unix_library(const std::string &path, uint32_t function_count);
+	uint64_t load_bound_unix_library(const std::string &path, uint32_t function_count);
 	void drain_unix_events(const std::function<void(uint64_t)> &signal);
 	uint32_t copy_unix_port(uint32_t guest_port) const;
 	void set_unix_pump(std::function<void()> pump);

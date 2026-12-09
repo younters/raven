@@ -51,6 +51,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 
 namespace raven {
 
@@ -287,6 +288,14 @@ GuestAgent::GuestAgent(const std::string &bootstrap, std::chrono::milliseconds t
 			native_environment.emplace_back(std::string("DXMT_CONFIG_FILE=") + file);
 		for (const char *key : {"MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION", "MTL_CAPTURE_ENABLED", "RAVEN_D3D12_BACKEND"})
 			if (const char *value = std::getenv(key)) native_environment.emplace_back(std::string(key) + "=" + value);
+		// A host variable named RAVEN_NATIVE_<NAME> reaches the agent, and the unix libraries it loads, as <NAME>, as RAVEN_GUEST_<NAME>
+		// reaches the program.
+		for (char **entry = environ; *entry; ++entry) {
+			constexpr std::string_view prefix = "RAVEN_NATIVE_";
+			const std::string_view variable(*entry);
+			if (variable.starts_with(prefix) && variable.find('=') > prefix.size() && variable.find('=') != std::string_view::npos)
+				native_environment.emplace_back(variable.substr(prefix.size()));
+		}
 		const int spawned = spawn_x87_guest(&pid, bootstrap, name, x86, &actions, &attributes, std::move(native_environment));
 		posix_spawn_file_actions_destroy(&actions);
 		posix_spawnattr_destroy(&attributes);
@@ -2543,7 +2552,8 @@ uint64_t NativeProcess::load_unix_library(const std::string &path, uint32_t func
 {
 	FEX_RETURN(load_unix_library, path, function_count);
 	state->require_stopped();
-	if (state->mode != NativeMode::x64 || !function_count || function_count > 4096 || path.empty() ||
+	// A count of 0 asks the agent to take the library's own (RAVEN_UNIXLIB_PATH).
+	if (state->mode != NativeMode::x64 || function_count > 4096 || path.empty() ||
 		path.find('\0') != path.npos || path.size() >= RAVEN_CONTROL_DATA_SIZE)
 		throw std::runtime_error("invalid x64 unix library request");
 	std::memcpy(state->child->data, path.c_str(), path.size() + 1);

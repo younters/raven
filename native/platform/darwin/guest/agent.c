@@ -619,7 +619,9 @@ static void serve(struct raven_service_channel *service)
 		ok = errno == 0;
 		break;
 	case RAVEN_SERVICE_LOAD_UNIXLIB: {
-		if (!a[0] || a[0] > 4096 || unix_library_count == 32 || !memchr(data_area, 0, RAVEN_CONTROL_DATA_SIZE)) {
+		// A count of 0 takes the library's own: one bound through RAVEN_UNIXLIB_PATH, whose table the controller cannot read.
+		uint64_t count = a[0];
+		if (count > 4096 || unix_library_count == 32 || !memchr(data_area, 0, RAVEN_CONTROL_DATA_SIZE)) {
 			errno = EINVAL;
 			ok = 0;
 			break;
@@ -637,7 +639,9 @@ static void serve(struct raven_service_channel *service)
 		}
         const struct raven_unix_contract *(*get_contract)(void) = dlsym(module, "raven_unix_get_contract");
         const struct raven_unix_contract *contract = get_contract ? get_contract() : NULL;
-        if (!contract || contract->version != RAVEN_UNIX_CONTRACT_VERSION || contract->count != a[0] ||
+        if (contract && !count && contract->count && contract->count <= 4096)
+            count = contract->count;
+        if (!contract || contract->version != RAVEN_UNIX_CONTRACT_VERSION || contract->count != count ||
             !contract->argument_sizes || !contract->validate || !contract->set_memory_check) {
             fprintf(stderr, "raven-bootstrap: unixlib compiled contract/count mismatch; reprovision overlay\n");
             dlclose(module); errno = ENOEXEC; ok = 0; break;
@@ -657,7 +661,7 @@ static void serve(struct raven_service_channel *service)
 		if (initialize)
 			initialize(control);
 		if (wrap)
-			functions = wrap(functions, (uint32_t)a[0]);
+			functions = wrap(functions, (uint32_t)count);
 		if (!functions) {
 			errno = ENOEXEC;
 			ok = 0;
@@ -668,7 +672,7 @@ static void serve(struct raven_service_channel *service)
         register_unix_code(((void **)functions)[0]);
         void *checked_copy=dlsym(module,"raven_unix_copy");
         if (checked_copy) register_unix_code(checked_copy);
-		unix_libraries[index] = (struct unix_library){module, functions, (uint32_t)a[0], contract};
+		unix_libraries[index] = (struct unix_library){module, functions, (uint32_t)count, contract};
 		__atomic_store_n(&unix_library_count, index + 1, __ATOMIC_RELEASE);
 		result = (uint64_t)functions;
 		break;

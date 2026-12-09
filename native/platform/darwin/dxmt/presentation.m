@@ -491,3 +491,68 @@ void raven_mullion_wrap_presentation(void **table)
     table[72] = mullion_create_view;
     table[73] = release_view;
 }
+
+// unix_present.h: the same layers and drawables for a unix library that draws with Metal itself, called from its own code rather
+// than through a guest's unix-call table, so its arguments are trusted.
+#include "../unix_present.h"
+
+void *raven_present_layer(uint64_t hwnd, void *device)
+{
+	if (!raven_dxmt_control() || !device) return NULL;
+	uint64_t args[4] = {hwnd, (uint64_t)device, 0, 0};
+	create_view(args);
+	return (void *)args[2];
+}
+
+int raven_present_resize(void *opaque, uint32_t width, uint32_t height, uint32_t format)
+{
+	RavenDXMTLayer *layer = (RavenDXMTLayer *)opaque;
+	if (!layer || !width || !height || width > 16384 || height > 16384 || (format != 70 && format != 80)) return -1;
+	struct layer_props next = layer->props;
+	next.scale = 1;
+	next.width = width;
+	next.height = height;
+	next.format = format;
+	next.opaque = true;
+	if (next.width != layer->props.width || next.height != layer->props.height || next.format != layer->props.format)
+		[layer->frames removeAllObjects];
+	layer->props = next;
+	return 0;
+}
+
+void *raven_present_drawable(void *layer)
+{
+	if (!layer) return NULL;
+	uint64_t args[2] = {(uint64_t)layer, 0};
+	@autoreleasepool {
+		// A drawable made only to be discarded is autoreleased: keep it until its frame is committed.
+		if (next_drawable(args) || !args[1]) return NULL;
+		[(id)args[1] retain];
+	}
+	return (void *)args[1];
+}
+
+void *raven_present_texture(void *drawable)
+{
+	return drawable ? (void *)((RavenDXMTDrawable *)drawable)->texture : NULL;
+}
+
+int raven_present_commit(void *drawable, void *command_buffer, double minimum_duration)
+{
+	if (!drawable || !command_buffer || !isfinite(minimum_duration) || minimum_duration < 0 || minimum_duration > 1) {
+		[(id)drawable release];
+		return -1;
+	}
+	uint64_t args[2] = {(uint64_t)command_buffer, (uint64_t)drawable};
+	const int32_t status = present_common(args, minimum_duration);
+	// The completion handler holds the drawable from here.
+	[(id)drawable release];
+	return status ? -1 : 0;
+}
+
+void raven_present_release(void *layer)
+{
+	if (!layer) return;
+	uint64_t args = (uint64_t)layer;
+	release_view(&args);
+}

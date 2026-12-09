@@ -1,8 +1,12 @@
 #include "unix_calls.h"
 #include "mullion/backend.h"
+#ifdef RAVEN_FEX_PROCESS
+#include "fex/fex_process.h"
+#endif
 #include <fstream>
 #include <algorithm>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -40,6 +44,36 @@ bool darwin_graphics_system_module(std::string_view name, bool x64)
         return true;
     // The runtime's dcomp.dll forwards device creation to the DXMT composition device.
     return name == "dcomp-metal.dll" && std::filesystem::is_regular_file(dxmt_root() / "pe64/dcomp-metal.dll");
+}
+
+namespace {
+// The unix library of a PE module that is none of the pinned graphics drivers, as Wine finds it on WINEDLLPATH: <stem>.so in the
+// folder named for the engine's architecture (x86_64-unix for the Rosetta agent, aarch64-unix for FEX, which runs it in this
+// process) in one of the folders RAVEN_UNIXLIB_PATH lists, separated by colons. Empty when there is none.
+std::filesystem::path bound_unix_library(std::string_view module)
+{
+	const char *list = std::getenv("RAVEN_UNIXLIB_PATH");
+	if (!list || !*list || module.empty()) return {};
+	const auto dot = module.rfind('.');
+	std::string stem(module.substr(0, dot));
+	std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+	if (stem.empty() || stem.find('/') != std::string::npos || stem.find('\\') != std::string::npos) return {};
+#ifdef RAVEN_FEX_PROCESS
+	const char *folder = fex_execution_selected() ? "aarch64-unix" : "x86_64-unix";
+#else
+	const char *folder = "x86_64-unix";
+#endif
+	std::string_view rest(list);
+	while (!rest.empty()) {
+		const auto colon = rest.find(':');
+		const auto entry = rest.substr(0, colon);
+		rest = colon == std::string_view::npos ? std::string_view() : rest.substr(colon + 1);
+		if (entry.empty()) continue;
+		auto path = std::filesystem::path(std::string(entry)) / folder / (stem + ".so");
+		if (std::filesystem::is_regular_file(path)) return path;
+	}
+	return {};
+}
 }
 
 std::optional<ModuleBytes> darwin_graphics_module(std::string_view name, bool x64)
@@ -125,6 +159,31 @@ bool DarwinUnixCalls::dispatch(std::string_view name)
 					std::cerr << ' ' << module_name;
 			std::cerr << std::dec << (mtld3d ? " (mtld3d)" : "") << '\n';
 		}
+		// A module bound through RAVEN_UNIXLIB_PATH: the agent, or FEX, takes its table's size from its contract.
+		if (!mtld3d && process.mode() == NativeMode::x64)
+			for (const auto &[module_name, module] : modules.all()) {
+				if (module->loaded.base() != args[1] || module_name == "winemetal.dll") continue;
+				const auto path = bound_unix_library(module_name);
+				if (path.empty()) break;
+				try {
+					process.validate_write_memory(args[3], 8);
+					if (args[5]) process.validate_write_memory(args[5], 8);
+					auto handle = handles.find(args[1]);
+					if (handle == handles.end())
+						handle = handles.emplace(args[1], process.load_unix_library(path.string(), 0)).first;
+					process.write_memory(args[3], {reinterpret_cast<const uint8_t *>(&handle->second), 8});
+					if (args[5]) {
+						const uint64_t size = 8;
+						process.write_memory(args[5], {reinterpret_cast<const uint8_t *>(&size), 8});
+					}
+					if (std::getenv("RAVEN_TRACE_UNIX")) std::cerr << "raven: unix library " << path.string() << " bound to " << module_name << '\n';
+					process.return_api(0);
+				} catch (const std::runtime_error &error) {
+					std::cerr << "raven: unix library " << path.string() << ": " << error.what() << '\n';
+					process.return_api(0xc0000001U);
+				}
+				return true;
+			}
 		if (!mtld3d) found = modules.all().find("winemetal.dll");
 		const char *mtld_root = std::getenv("RAVEN_MTLD3D_ARM64_ROOT");
 		const auto root = mtld3d ? std::filesystem::path(mtld_root ? mtld_root : "") : dxmt_root();

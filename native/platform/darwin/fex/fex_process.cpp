@@ -1502,10 +1502,41 @@ uint32_t FexProcess::copy_unix_port(uint32_t port) const
 {
 	return mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS ? port : 0;
 }
+// A unix library bound through RAVEN_UNIXLIB_PATH: arm64 code that runs in this process with its own table, checked by its contract
+// (count 0 takes the contract's). It may present through unix_present.h, which raven_unixlib_init connects to the desktop.
+uint64_t FexProcess::load_bound_unix_library(const std::string &path, uint32_t count)
+{
+	if (wow64_module) throw std::runtime_error("FEX binds unix libraries for 64-bit programs only");
+	for (size_t i = 0; i < unix_libraries_loaded(); ++i)
+		if (unix_libraries[i].path == path) return i + 1;
+	void *image = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	if (!image) throw std::runtime_error(dlerror());
+	std::unique_ptr<void, decltype(&dlclose)> image_guard(image, dlclose);
+	auto get_contract = reinterpret_cast<const raven_unix_contract *(*)()>(dlsym(image, "raven_unix_get_contract"));
+	const auto *contract = get_contract ? get_contract() : nullptr;
+	if (contract && !count) count = contract->count;
+	if (!contract || contract->version != RAVEN_UNIX_CONTRACT_VERSION || !count || count > 4096 || contract->count != count ||
+		!contract->argument_sizes || !contract->validate || !contract->set_memory_check)
+		throw std::runtime_error("unix library contract missing or mismatched: " + path);
+	auto table = reinterpret_cast<int32_t (**)(void *)>(dlsym(image, "__wine_unix_call_funcs"));
+	if (!table) throw std::runtime_error("unix library has no __wine_unix_call_funcs: " + path);
+	auto version = reinterpret_cast<uint32_t (*)()>(dlsym(image, "raven_unixlib_protocol_version"));
+	auto init = reinterpret_cast<void (*)(raven_control *)>(dlsym(image, "raven_unixlib_init"));
+	if (init && (!version || version() != RAVEN_GUEST_VERSION)) throw std::runtime_error("unix library adapter protocol mismatch: " + path);
+	contract->set_memory_check(unix_check_range);
+	if (init) init(unix_control);
+	register_unix_code(reinterpret_cast<void *>(table[0]));
+	register_unix_code(reinterpret_cast<void *>(contract->validate));
+	const auto handle = publish_unix_library({path, image, table, count, contract});
+	image_guard.release();
+	return handle;
+}
 uint64_t FexProcess::load_unix_library(const std::string &path, uint32_t count)
 {
 	state->require_owner();
 	const bool mtld3d = std::filesystem::path(path).filename() == "mtld3d.so";
+	if (!mtld3d && std::filesystem::path(path).filename() != "winemetal.so")
+		return load_bound_unix_library(path, count);
 	if (wow64_module && !mtld3d) throw std::runtime_error("FEX WoW64 translator is only defined for mtld3d");
 	if ((!mtld3d && std::filesystem::path(path).filename() != "winemetal.so") ||
 	    (mtld3d ? count != 22 : mullion_selected() ? count != 197 : count != 132 && count != 146))
