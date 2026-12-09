@@ -1130,6 +1130,15 @@ uint64_t fex_guest_floor()
 	// 64 KiB at a time gives up. Start at the first 4 GiB boundary from 2 TiB that has 4 GiB free above it.
 	constexpr uint64_t granule = 1ULL << 32;
 	uint64_t floor = 0x20000000000ULL;
+	// RAVEN_FEX_GUEST_FLOOR moves the start, for a program whose memory must stay below some address (a console title's GPU page
+	// table covers 2^40 bytes). Rounded up to 4 GiB; at least 4 GiB, below the 128 TiB user limit.
+	if (const char *requested = std::getenv("RAVEN_FEX_GUEST_FLOOR"); requested && *requested) {
+		char *end = nullptr;
+		const unsigned long long value = std::strtoull(requested, &end, 0);
+		if (end && !*end && value >= granule && value < 0x7f0000000000ULL) floor = (value + granule - 1) & ~(granule - 1);
+		else std::cerr << "raven: ignoring RAVEN_FEX_GUEST_FLOOR=" << requested << '\n';
+	}
+	const uint64_t start = floor;
 	for (int step = 0; step < 4096; ++step) {
 		mach_vm_address_t base = floor;
 		mach_vm_size_t length = 0;
@@ -1142,7 +1151,7 @@ uint64_t fex_guest_floor()
 		if (status != KERN_SUCCESS || base >= floor + granule) return floor;
 		floor = (base + length + granule - 1) & ~(granule - 1);
 	}
-	return 0x20000000000ULL;
+	return start;
 }
 void fex_register_image_reservation(uint64_t address, uint64_t size)
 {
