@@ -1,6 +1,8 @@
 #include "nt/memory.h"
 #include "decommit_transaction.h"
 #include <algorithm>
+#include <optional>
+#include <vector>
 #include <sys/mman.h>
 
 namespace raven {
@@ -159,6 +161,171 @@ NativeMemoryRange NativeMemory::allocate(uint64_t address, uint64_t size, uint32
 	if (!address)
 		next=selected+((length+65535)&~uint64_t(65535));
 	return {selected,length};
+}
+
+uint64_t NativeMemory::free_space(uint64_t lowest, uint64_t highest, uint64_t alignment, uint64_t length)
+{
+	// No lowest address starts at the runtime's floor, unless the highest one lies below it: a request for the low 4 GiB, which Windows
+	// meets from 64 KiB up.
+	const uint64_t start=lowest ? lowest : highest && highest<floor ? 65536 : floor;
+	const uint64_t from=std::max<uint64_t>(start, 65536), to=highest ? std::min(highest+1,user_limit) : user_limit;
+	const auto up=[&](uint64_t value) { return (value+alignment-1) & ~(alignment-1); };
+	if (from>=to || length>to-from)
+		return 0;
+	const uint64_t step=up(length);
+	uint64_t selected=next>=from && next<to ? up(next) : up(from);
+	bool wrapped=false;
+	for (size_t tries=0; tries<20000; ++tries) {
+		if (selected<from || selected>to || length>to-selected) {
+			if (wrapped)
+				return 0;
+			wrapped=true;
+			selected=up(from);
+			continue;
+		}
+		if (process.memory_available(selected,length))
+			return selected;
+		selected+=step;
+	}
+	return 0;
+}
+
+NativeMemoryRange NativeMemory::allocate_in(uint64_t address, uint64_t size, uint32_t type, uint32_t access, uint64_t lowest,
+	uint64_t highest, uint64_t alignment)
+{
+	std::lock_guard guard_lock(guard);
+	constexpr uint32_t reserve_placeholder=0x40000, replace_placeholder=0x4000, write_watch=0x200000;
+	if (!alignment)
+		alignment=65536;
+	if (alignment<65536 || (alignment & (alignment-1)) || (lowest && highest && lowest>highest))
+		return {0,0,invalid};
+	const bool watch=type & write_watch;
+	type&=~write_watch;
+	if (type & reserve_placeholder) {
+		// A placeholder is reserved space and nothing else: never committed, never accessible, a whole number of granules.
+		if (type!=(reserve_placeholder|0x2000) || access!=1 || !size || (size & 65535) || (address & 65535) || watch)
+			return {0,0,invalid};
+		if (!address && !(address=free_space(lowest,highest,alignment,size)))
+			return {0,0,no_memory};
+		return put_placeholder(address,size);
+	}
+	if (type & replace_placeholder) {
+		// The allocation takes the place of a placeholder of exactly its size, which comes back if it cannot.
+		if (!address || !(type & 0x2000))
+			return {0,0,invalid};
+		const auto taken=take_placeholder(address,size);
+		if (taken.status)
+			return taken;
+		auto result=allocate(address,size,type & ~replace_placeholder,access);
+		if (result.status) {
+			put_placeholder(address,size);
+			return result;
+		}
+		if (watch)
+			if (const auto found=region(result.address,1); found!=regions.end()) found->second.watched=true;
+		return result;
+	}
+	if (!address && (lowest || highest || alignment!=65536) && (type & 0x2000)) {
+		const uint64_t length=(size+4095) & ~uint64_t(4095);
+		if (!size || !(address=free_space(lowest,highest,alignment,length)))
+			return {0,0,no_memory};
+	}
+	auto result=allocate(address,size,type,access);
+	if (!result.status && watch)
+		if (const auto found=region(result.address,1); found!=regions.end()) found->second.watched=true;
+	return result;
+}
+
+NativeMemoryRange NativeMemory::put_placeholder(uint64_t address, uint64_t size)
+{
+	std::lock_guard guard_lock(guard);
+	if (!size || (size & 65535) || (address & 65535) || !range(address,size,user_limit) || regions.size()>=10000)
+		return {0,0,invalid};
+	if (!process.memory_available(address,size))
+		return {0,0,conflict};
+	auto [found,inserted]=regions.emplace(address,Region{size,1,PageMap(size/4096,0),false});
+	if (!inserted)
+		return {0,0,conflict};
+	found->second.placeholder=true;
+	try { process.map_memory(size,PROT_NONE,address); }
+	catch (...) { regions.erase(found); throw; }
+	reserved_total+=size;
+	return {address,size};
+}
+
+NativeMemoryRange NativeMemory::take_placeholder(uint64_t address, uint64_t size)
+{
+	std::lock_guard guard_lock(guard);
+	const auto found=regions.find(address);
+	if (found==regions.end() || !found->second.placeholder || found->second.size!=size)
+		return {0,0,found==regions.end() ? conflict : invalid};
+	process.unmap_memory(address);
+	reserved_total-=size;
+	regions.erase(found);
+	return {address,size};
+}
+
+NativeMemoryRange NativeMemory::split_placeholder(std::map<uint64_t,Region>::iterator found, uint64_t address, uint64_t size)
+{
+	std::lock_guard guard_lock(guard);
+	const uint64_t base=found->first, whole=found->second.size, end=address+size;
+	if ((address & 65535) || (size & 65535) || address<base || end>base+whole)
+		return {0,0,invalid};
+	if (address==base && size==whole)
+		return {address,size};
+	take_placeholder(base,whole);
+	// The host's mapping is replaced by one for each part; nothing else runs in this process's calls in between.
+	for (const auto &[at,length] : {std::pair{base,address-base}, std::pair{address,size}, std::pair{end,base+whole-end}})
+		if (length) {
+			const auto part=put_placeholder(at,length);
+			if (part.status)
+				return part;
+		}
+	return {address,size};
+}
+
+NativeMemoryRange NativeMemory::join_placeholders(uint64_t address, uint64_t size)
+{
+	std::lock_guard guard_lock(guard);
+	if (!size || (address & 65535) || (size & 65535))
+		return {0,0,invalid};
+	std::vector<std::pair<uint64_t,uint64_t>> parts;
+	for (uint64_t at=address; at<address+size;) {
+		const auto found=regions.find(at);
+		if (found==regions.end() || !found->second.placeholder || found->second.size>address+size-at)
+			return {0,0,invalid};
+		parts.emplace_back(at,found->second.size);
+		at+=found->second.size;
+	}
+	if (parts.size()==1)
+		return {address,size};
+	for (const auto &[at,length] : parts)
+		take_placeholder(at,length);
+	return put_placeholder(address,size);
+}
+
+std::optional<std::vector<uint64_t>> NativeMemory::written_pages(uint64_t address, uint64_t size, size_t limit, bool reset)
+{
+	std::lock_guard guard_lock(guard);
+	(void)reset;
+	const uint64_t base=address & ~uint64_t(4095), length=(size+address-base+4095) & ~uint64_t(4095);
+	const auto found=region(base,length);
+	if (found==regions.end() || !found->second.watched)
+		return std::nullopt;
+	std::vector<uint64_t> pages;
+	const auto first=(base-found->first)/4096;
+	for (uint64_t page=0; page<length/4096 && pages.size()<limit; ++page)
+		if (found->second.pages.at(first+page))
+			pages.push_back(base+page*4096);
+	return pages;
+}
+
+bool NativeMemory::reset_written_pages(uint64_t address, uint64_t size)
+{
+	std::lock_guard guard_lock(guard);
+	const uint64_t base=address & ~uint64_t(4095), length=(size+address-base+4095) & ~uint64_t(4095);
+	const auto found=region(base,length);
+	return found!=regions.end() && found->second.watched;
 }
 
 NativeMemoryRange NativeMemory::map_view(int descriptor, uint64_t offset, uint64_t size, uint32_t access, uint64_t requested, bool charged)

@@ -44,6 +44,23 @@ public:
 #endif
 	NativeMemoryRange free(uint64_t address, uint64_t size, uint32_t type);
 	NativeMemoryRange protect(uint64_t address, uint64_t size, uint32_t protection);
+#ifdef __APPLE__
+	// VirtualAlloc2: an allocation whose address, when the caller leaves it to the system, lies in [lowest, highest] at a multiple of
+	// `alignment` (0: anywhere, at 64 KiB). Takes the placeholder flags (MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER) and
+	// MEM_WRITE_WATCH as well as allocate's.
+	NativeMemoryRange allocate_in(uint64_t address, uint64_t size, uint32_t type, uint32_t protection, uint64_t lowest, uint64_t highest,
+		uint64_t alignment);
+	// A placeholder of exactly [address, address + size) gives way, so a view can be mapped there (MapViewOfFile3 with
+	// MEM_REPLACE_PLACEHOLDER); put_placeholder makes the range one again (after a failed map, or UnmapViewOfFile2 with
+	// MEM_PRESERVE_PLACEHOLDER once the view is gone).
+	NativeMemoryRange take_placeholder(uint64_t address, uint64_t size);
+	NativeMemoryRange put_placeholder(uint64_t address, uint64_t size);
+	// GetWriteWatch: the pages of a MEM_WRITE_WATCH allocation in the range that may have been written since the last reset, up to
+	// `limit` of them; `reset` starts again from here. Writes are not observed, so every committed page counts as written: what a
+	// caller copies or checks because of it is always correct, never less than needed.
+	std::optional<std::vector<uint64_t>> written_pages(uint64_t address, uint64_t size, size_t limit, bool reset);
+	bool reset_written_pages(uint64_t address, uint64_t size);
+#endif
 	std::optional<std::array<uint8_t,48>> query(uint64_t address) const;
 	// A mapped program image: its pages can be protected and queried although the program never allocated them. Each section starts with
 	// the access its flags give, and every later change is remembered.
@@ -123,6 +140,10 @@ private:
 		PageMap pages;
 #ifdef __APPLE__
 		bool charged = true;
+		// Reserved as a placeholder: replaced whole by a view or an allocation, split and joined by VirtualFree.
+		bool placeholder = false;
+		// Allocated with MEM_WRITE_WATCH.
+		bool watched = false;
 #endif
 	};
 	struct Image {
@@ -150,6 +171,9 @@ private:
 	void settle();
 #ifdef __APPLE__
 	void budget_windows();
+	NativeMemoryRange split_placeholder(std::map<uint64_t,Region>::iterator found, uint64_t address, uint64_t size);
+	NativeMemoryRange join_placeholders(uint64_t address, uint64_t size);
+	uint64_t free_space(uint64_t lowest, uint64_t highest, uint64_t alignment, uint64_t length);
 	void discard_committed(const Region &, uint64_t region_base, uint64_t base, uint64_t length);
 	void commit_changed();
 	CommitBlockLock lock_commits() const { return CommitBlockLock(commit_block); }

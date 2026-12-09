@@ -320,6 +320,25 @@ NativeMemoryRange NativeMemory::free(uint64_t address, uint64_t size, uint32_t t
 	auto commits=lock_commits(); // Serialize this transaction with guest commit preludes.
 #endif
 	settle();
+#ifdef __APPLE__
+	// MEM_RELEASE with MEM_PRESERVE_PLACEHOLDER splits a placeholder, or turns an allocation that replaced one back into one; with
+	// MEM_COALESCE_PLACEHOLDERS it joins the placeholders that fill the range.
+	if (type==0x8002) {
+		const auto found=region(address,size ? size : 1);
+		if (found==regions.end() || !size)
+			return {0,0,invalid};
+		if (found->second.placeholder)
+			return split_placeholder(found,address,size);
+		if (address!=found->first || size!=found->second.size)
+			return {0,0,invalid};
+		const auto released=free(address,0,0x8000);
+		if (released.status)
+			return released;
+		return put_placeholder(address,size);
+	}
+	if (type==0x8001)
+		return join_placeholders(address,size);
+#endif
 	if (type!=0x4000 && type!=0x8000)
 		return {0,0,unsupported};
 	const auto found=region(address,size);

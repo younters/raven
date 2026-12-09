@@ -87,8 +87,26 @@ bool is_xinput(std::string_view dll)
 
 }
 
+// Windows 10 1803 memory calls that kernel32 publishes through api-ms-win-core-memory-l1-1-5/6 and mingw-w64's kernel32 import library
+// does not list.
+constexpr std::string_view kernel32_added[]{"MapViewOfFile3", "UnmapViewOfFile2", "VirtualAlloc2"};
+
 std::span<const std::string_view> system_export_names(std::string_view dll)
 {
+	if (dll == "kernel32.dll") {
+		static const auto merged = [] {
+			std::vector<std::string_view> list;
+			for (const auto &[name, exports] : libraries)
+				if (name == "kernel32.dll")
+					list.assign(exports.begin(), exports.end());
+			for (const auto name : kernel32_added)
+				if (std::find(list.begin(), list.end(), name) == list.end())
+					list.push_back(name);
+			std::sort(list.begin(), list.end());
+			return list;
+		}();
+		return merged;
+	}
 	for (const auto &[name, exports] : libraries)
 		if (name == dll)
 			return exports;

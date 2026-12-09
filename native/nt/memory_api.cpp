@@ -800,6 +800,96 @@ void register_memory_api(ApiRegistry &registry, KernelContext &context)
 		memory.free(call[0], 0, 0x8000);
 		call.ret(1);
 	});
+#ifdef __APPLE__
+	// The process argument of the Windows 10 memory calls: this process (its pseudo handle, or none) is all they serve.
+	const auto own_process = [](ApiCall &call, uint64_t handle) {
+		return !handle || handle == UINT64_MAX || (call.pointer_width() == 4 && handle == UINT32_MAX);
+	};
+	// VirtualAlloc2's extended parameters: address requirements (lowest and highest address, alignment) are honoured; the NUMA node
+	// changes nothing with one node, and the others are refused.
+	struct Requirements { uint64_t lowest = 0, highest = 0, alignment = 0; bool ok = true; };
+	const auto requirements = [](ApiCall &call, uint64_t parameters, uint32_t count) {
+		Requirements result;
+		const auto width = call.pointer_width();
+		for (uint32_t index = 0; index < count && result.ok; ++index) {
+			const uint64_t at = parameters + index * 16;
+			const uint64_t kind = call.load<uint64_t>(at) & 0xff;
+			if (kind == 1) {
+				const auto pointer = call.load_pointer(at + 8);
+				if (!pointer) { result.ok = false; break; }
+				result.lowest = call.load_pointer(pointer);
+				result.highest = call.load_pointer(pointer + width);
+				result.alignment = call.load_pointer(pointer + 2 * width);
+			} else if (kind != 2 && kind != 0) {
+				result.ok = false;
+			}
+		}
+		return result;
+	};
+	const auto allocate2 = [&memory, own_process, requirements](ApiCall &call) {
+		// HANDLE process, PVOID base, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count
+		if (!own_process(call, call[0])) { call.fail(50); return; }
+		const auto wanted = call.u32(6) && call[5] ? requirements(call, call[5], call.u32(6)) : Requirements{};
+		if (!wanted.ok) { call.fail(87); return; }
+		const auto result = memory.allocate_in(call[1], call[2], call.u32(3), call.u32(4), wanted.lowest, wanted.highest, wanted.alignment);
+		if (result.status)
+			call.fail(result.status == 0xc0000017U ? 8 : result.status == 0xc000012dU ? 1455 : result.status == 0xc0000018U ? 487 : 87);
+		else
+			call.ret(result.address);
+	};
+	registry.add("VirtualAlloc2", 7, allocate2);
+	// MapViewOfFile3: a view at an address of the caller's choosing, in place of a placeholder of its size with MEM_REPLACE_PLACEHOLDER.
+	registry.add("MapViewOfFile3", 9, [&registry, &memory, own_process](ApiCall &call) {
+		// HANDLE mapping, HANDLE process, PVOID base, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, parameters, count
+		const auto map = registry.find("MapViewOfFileEx");
+		if (!map || !own_process(call, call[1])) { call.fail(50); return; }
+		const uint32_t type = call.u32(5), protect = call.u32(6);
+		if (type & ~0x4000U) { call.fail(87); return; }
+		const bool replace = type & 0x4000;
+		if (replace && (!call[2] || !call[4])) { call.fail(87); return; }
+		if (replace) {
+			const auto taken = memory.take_placeholder(call[2], call[4]);
+			if (taken.status) { call.fail(487); return; }
+		}
+		const uint32_t rights = (protect & 0x44 ? 0x6U : protect & 0x88 ? 0x1U : 0x4U) | (protect & 0xf0 ? 0x20U : 0U);
+		ApiCall inner(call.process, call.environment, {call[0], rights, call[3] >> 32, call[3] & 0xffffffffU, call[4], call[2]});
+		map->second(inner);
+		if (!inner.result && replace)
+			memory.put_placeholder(call[2], call[4]);
+		if (inner.result) call.ret(inner.result); else call.fail(call.last_error());
+	});
+	// UnmapViewOfFile2: with MEM_PRESERVE_PLACEHOLDER the view's range becomes a placeholder again.
+	registry.add("UnmapViewOfFile2", 3, [&registry, &memory, own_process](ApiCall &call) {
+		const auto unmap = registry.find("UnmapViewOfFile");
+		if (!unmap || !own_process(call, call[0])) { call.fail(50); return; }
+		if (call.u32(2) & ~0x3U) { call.fail(87); return; }
+		uint64_t size = 0;
+		if (const auto info = memory.query(call[1]))
+			for (size_t byte = 0; byte < 8; ++byte) size |= uint64_t((*info)[24 + byte]) << (byte * 8);
+		ApiCall inner(call.process, call.environment, {call[1]});
+		unmap->second(inner);
+		if (!inner.result) { call.fail(call.last_error()); return; }
+		if ((call.u32(2) & 2) && size && memory.put_placeholder(call[1], (size + 65535) & ~uint64_t(65535)).status) { call.fail(487); return; }
+		call.ret(1);
+	});
+	// GetWriteWatch and ResetWriteWatch over MEM_WRITE_WATCH allocations (see NativeMemory::written_pages).
+	registry.add("GetWriteWatch", 6, [&memory](ApiCall &call) {
+		// DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG_PTR *count, ULONG *granularity
+		if ((call.u32(0) & ~1U) || !call[3] || !call[4]) { call.ret(87); return; }
+		const uint64_t limit = call.load_pointer(call[4]);
+		const auto pages = memory.written_pages(call[1], call[2], limit, call.u32(0) & 1);
+		if (!pages) { call.ret(87); return; }
+		const auto width = call.pointer_width();
+		for (size_t index = 0; index < pages->size(); ++index)
+			call.store_pointer(call[3] + index * width, (*pages)[index]);
+		call.store_pointer(call[4], pages->size());
+		if (call[5]) call.store<uint32_t>(call[5], 4096);
+		call.ret(0);
+	});
+	registry.add("ResetWriteWatch", 2, [&memory](ApiCall &call) {
+		call.ret(memory.reset_written_pages(call[0], call[1]) ? 0 : 87);
+	});
+#endif
 	// The native forms map and unmap views of this process through the calls above; the page protection names the view's access.
 	registry.add("NtMapViewOfSection", 10, [&registry, &objects](ApiCall &call) {
 		const auto mapping = objects.object_as<SectionObject>(call[0]);
