@@ -343,6 +343,20 @@ CRT double erfc(double x)
 	return x < 0.0 ? 2.0 - complement : complement;
 }
 
+/* The float forms, through the double ones. */
+CRT float erff(float x) { return (float)erf(x); }
+CRT float erfcf(float x) { return (float)erfc(x); }
+
+/* nexttowardf: long double is double here. */
+CRT float nexttowardf(float x, double y)
+{
+	if (x != x || y != y)
+		return (float)(x + y);
+	if ((double)x == y)
+		return (float)y;
+	return nextafterf(x, (double)x < y ? __builtin_inff() : -__builtin_inff());
+}
+
 /* The gamma function by Lanczos' approximation (g = 7, nine terms), with the reflection formula below one half. */
 CRT double tgamma(double x)
 {
