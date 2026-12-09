@@ -690,6 +690,30 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		if (transfer_pipe(context, call, false))
 			return;
+		// The standard handles inherited from the host write straight to their descriptors, as NativeObjectAPI serves WriteFile on them;
+		// NtWriteFile comes here.
+		if (!file_of(call[0]) && !call[4]) {
+			const auto bytes = call.read(call[1], call.u32(2));
+			uint64_t total = 0;
+			NativeObjectResult result{};
+			for (size_t at = 0; at < bytes.size() || (at == 0 && bytes.empty());) {
+				const size_t size = std::min<size_t>(bytes.size() - at, 1 << 20);
+				result = objects.write_file(call[0], std::span<const uint8_t>(bytes.data() + at, size));
+				if (result.status) break;
+				total += result.value;
+				at += size_t(result.value);
+				if (!result.value) break;
+			}
+			if (result.status != 0xc0000008U) {
+				if (call[3]) call.store<uint32_t>(call[3], uint32_t(total));
+				if (result.status && !total) {
+					call.fail(result.status == 0xc0000022U ? 5 : result.status == 0xc000007fU ? 112 : 31);
+					return;
+				}
+				call.ret(1);
+				return;
+			}
+		}
 		const auto file = file_of(call[0]);
 		if (!file || file->directory || !file->writable()) {
 			call.fail(file ? 5 : 6);
