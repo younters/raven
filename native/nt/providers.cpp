@@ -205,7 +205,8 @@ const std::vector<FastStub> &fast_stubs_x86()
 
 const std::vector<FastStub> &fast_stubs()
 {
-	static const std::vector<FastStub> stubs = {
+	static const std::vector<FastStub> stubs = [] {
+	std::vector<FastStub> stubs = {
 		// mov eax, gs:[0x68]; ret
 		{"GetLastError", {0x65, 0x8b, 0x04, 0x25, 0x68, 0, 0, 0, 0xc3}},
 		// mov eax, gs:[0x48]; ret (the thread's ClientId.UniqueThread)
@@ -271,6 +272,21 @@ const std::vector<FastStub> &fast_stubs()
 			0x48, 0x85, 0xc0, 0x74, 0x16, 0x31, 0xdb, 0x48, 0x89, 0xd1, 0x66, 0x31, 0xc9, 0x48, 0x81, 0xc1, 0x00, 0x00, 0x01, 0x00,
 			0xf0, 0x49, 0x0f, 0xc7, 0x09, 0x75, 0xe5, 0x5b, 0xc3}},
 	};
+#ifdef __APPLE__
+	// Under Rosetta with RAVEN_PARALLEL every guest thread has a pthread of its own, yet the scheduler above is not threaded
+	// (threaded_host), so a served SwitchToThread is a cooperative switch through the runtime: hundreds of microseconds for a call that
+	// spin loops make thousands of times a second. The guest gives up its processor itself instead, with the Mach swtch_pri trap, and
+	// reports that it did. Not under FEX, whose syscall is its own. RAVEN_TRAPPED_YIELD=1 keeps the served form.
+	// push rdi; xor edi,edi; mov eax,0x100003c (swtch_pri); syscall; pop rdi; mov eax,1; ret
+	bool parallel_guest = std::getenv("RAVEN_PARALLEL") && !std::getenv("RAVEN_TRAPPED_YIELD");
+#ifdef RAVEN_FEX_PROCESS
+	parallel_guest = parallel_guest && !fex_execution_selected();
+#endif
+	if (parallel_guest)
+		stubs.push_back({"SwitchToThread", {0x57, 0x31, 0xff, 0xb8, 0x3c, 0x00, 0x00, 0x01, 0x0f, 0x05, 0x5f, 0xb8, 1, 0, 0, 0, 0xc3}});
+#endif
+	return stubs;
+	}();
 	return stubs;
 }
 
