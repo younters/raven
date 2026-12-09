@@ -120,9 +120,10 @@ void NativeTLS::validate() const
 {
 	if (integer(process, main_teb + 0x58, 8) != vector)
 		throw std::runtime_error("native loader TLS vector identity was modified");
+	// The index word is the module's own data, which Windows writes once at load and never reads back: a loader that maps an executable
+	// as a library may rewrite it (MacBox sets it to 0 after pointing the image's TLS loads at its slot). The slot's block is the loader's.
 	for (const auto &[module, entry] : entries)
-		if (entry.slot != UINT32_MAX && (integer(process, entry.index, 4) != entry.slot ||
-			integer(process, vector + uint64_t(entry.slot) * 8, 8) != entry.block))
+		if (entry.slot != UINT32_MAX && integer(process, vector + uint64_t(entry.slot) * 8, 8) != entry.block)
 			throw std::runtime_error("native loader TLS slot identity was modified");
 }
 
