@@ -920,6 +920,9 @@ void raven_agent_stop(int signal, siginfo_t *info, void *raw, uint32_t index)
 	thread->signal = signal == SIGUSR1 ? RAVEN_STOP_INTERRUPT : signal;
 	thread->code = info->si_code;
 	thread->fault_address = (uint64_t)info->si_addr;
+	// Bit 1 of the x86 page fault error code is set for a write (read-modify-write instructions included), bit 4 for a fetch.
+	const uint32_t fault_error = context->uc_mcontext->__es.__err;
+	thread->fault_access = signal != SIGSEGV && signal != SIGBUS ? 0 : fault_error & 0x10 ? 8 : fault_error & 0x2 ? 1 : 0;
 	thread->interrupts_answered = requested;
 	store(&thread->state, RAVEN_THREAD_STOPPED);
 	// The state is authoritative. A full nonblocking pipe already guarantees a scheduler wake.

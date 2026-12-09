@@ -135,7 +135,9 @@ struct raven_thread_channel {
 	uint32_t trace;
 	uint64_t fault_address;
 	uint32_t unix_active;
-	uint32_t reserved0;
+	// The access of a memory fault as Windows records it (0 read, 1 write, 8 execute), from the page fault error code Rosetta gives
+	// the agent. It takes the spare word, so the layout and the version do not change.
+	uint32_t fault_access;
 	// While stops are traced (RAVEN_TRACE_STOPS) the host counts its resumes here and the agent copies the count at each stop, so a
 	// stop can be matched to the resume it answers. They take two of the spare words, so the layout and the version do not change.
 	uint64_t resume_generation, stop_generation;

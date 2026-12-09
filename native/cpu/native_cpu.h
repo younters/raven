@@ -36,6 +36,8 @@ struct NativeResult {
 	uint32_t exception_flags = 0;
 	std::vector<uint64_t> exception_information{};
 	uint32_t exception_code = 0;
+	// The access an access violation made, as its first parameter records it: 0 read, 1 write, 8 execute.
+	uint32_t fault_access = 0;
 };
 
 struct NativeContext {

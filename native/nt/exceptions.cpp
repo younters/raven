@@ -89,7 +89,7 @@ ProcessorException processor_exception(NativeProcess &process, const NativeResul
 				break;
 			}
 		}
-		exception.parameters = {0, fault.fault_address};
+		exception.parameters = {fault.fault_access, fault.fault_address};
 		break;
 	case SIGBUS:
 		exception.status = 0xc0000006U;

@@ -2322,7 +2322,10 @@ NativeResult NativeProcess::resume(std::chrono::milliseconds timeout)
 		--registers.rip;
 	if (signal != SIGSEGV && signal != SIGBUS && signal != SIGILL && signal != SIGFPE)
 		fault_address = 0;
-	return {NativeStop::fault, registers.rax, registers.rip, signal, fault_address, code};
+	NativeResult fault{NativeStop::fault, registers.rax, registers.rip, signal, fault_address, code};
+	if (signal == SIGSEGV && fault_address)
+		fault.fault_access = thread.fault_access;
+	return fault;
 }
 
 void NativeProcess::set_api_argument(size_t index, uint32_t value)
