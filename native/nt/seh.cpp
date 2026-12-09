@@ -779,7 +779,7 @@ public:
 		size_t continuation_start = 0;
 		std::vector<Consolidation> consolidations;
 		Scratch scratch;
-		uint64_t last_fault_address = 0;
+		uint64_t last_fault_address = 0, last_fault_data = 0;
 		uint32_t last_fault_status = 0;
 		uint32_t fault_rounds = 0;
 	};
@@ -875,14 +875,24 @@ void register_exception_api(ApiRegistry &registry, KernelContext &context, Nativ
 			throw ProcessExit{0xc0000409U, rip, true};
 		}
 		const auto raised = processor_exception(context.process, fault, rip);
-		// A handler that keeps returning to the same instruction ends the run after a few rounds instead of spinning.
+		// A handler that keeps returning to the same instruction ends the run after a few rounds instead of spinning. The data address
+		// counts too: a handler that opens guarded pages one at a time (write tracking) sees one copy loop fault at the same instruction
+		// on page after page, each time making progress.
 		auto &state = exceptions->mine();
-		state.fault_rounds = state.last_fault_address == raised.address && state.last_fault_status == raised.status ?
-			state.fault_rounds + 1 : 1;
+		const uint64_t data = raised.parameters.size() >= 2 ? raised.parameters[1] : 0;
+		state.fault_rounds = state.last_fault_address == raised.address && state.last_fault_status == raised.status &&
+			state.last_fault_data == data ? state.fault_rounds + 1 : 1;
 		state.last_fault_address = raised.address;
+		state.last_fault_data = data;
 		state.last_fault_status = raised.status;
-		if (state.fault_rounds > 8)
+		if (state.fault_rounds > 8) {
+			const auto *module = unwinder.module_at(raised.address);
+			std::fprintf(stderr, "raven: exception %08x at %s+%llx (data %llx, access %llu) repeated after its handlers continued; ending\n",
+				raised.status, module ? module->name.c_str() : "unknown",
+				(unsigned long long)(module ? raised.address - module->loaded.base() : raised.address), (unsigned long long)data,
+				(unsigned long long)(raised.parameters.empty() ? 0 : raised.parameters[0]));
 			return;
+		}
 		context.process.enter_fault_dispatch();
 		set_context_rip(origin, raised.address);
 		auto record = exceptions->new_record(raised.status, raised.flags, raised.address, raised.parameters);
