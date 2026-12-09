@@ -1208,6 +1208,36 @@ uint64_t NativeProcess::map_shared(int descriptor, size_t size, uint64_t offset,
 	return map_descriptor(descriptor, size, offset);
 }
 
+void NativeProcess::detach_host_views(uint64_t address, uint64_t size)
+{
+#ifdef RAVEN_FEX_PROCESS
+	if (fex)
+		return;
+#endif
+	if (!size || address + size < address)
+		return;
+	// Only private memory: a section's view is the same object on both sides, which a remap in the guest leaves alone in the host.
+	for (auto view = state->shared_views.upper_bound(address); view != state->shared_views.begin();) {
+		--view;
+		if (view->first + view->second->size <= address)
+			break;
+		if (state->private_views.contains(view->first)) {
+			state->private_views.erase(view->first);
+			state->served_owners.erase(reinterpret_cast<uint64_t *>(view->second->host));
+			view = state->shared_views.erase(view);
+		}
+		break;
+	}
+	for (auto view = state->shared_views.lower_bound(address); view != state->shared_views.end() && view->first < address + size;) {
+		if (state->private_views.contains(view->first)) {
+			state->private_views.erase(view->first);
+			state->served_owners.erase(reinterpret_cast<uint64_t *>(view->second->host));
+			view = state->shared_views.erase(view);
+		} else
+			++view;
+	}
+}
+
 uint64_t NativeProcess::alias_host_memory([[maybe_unused]] void *host, [[maybe_unused]] size_t size)
 {
 	// Only FEX runs the guest in this process; a separate guest process would need its own window on the pages.

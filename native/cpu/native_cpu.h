@@ -168,6 +168,10 @@ public:
 	// The guest's own window on memory of this host process, such as a mapped GPU buffer: both sides see the same bytes without copying.
 	// Returns 0 when the engine cannot do it, and the window is released with unmap_memory.
 	uint64_t alias_host_memory(void *host, size_t size);
+	// A unix library replaced guest pages in [address, address + size) itself (mach_vm_remap in the agent): the controller's own window on
+	// any private memory there no longer shows them, so it reaches those regions through the guest from now on. Nothing to do under FEX,
+	// where the guest's memory is this process's.
+	void detach_host_views(uint64_t address, uint64_t size);
 	uint64_t load_unix_library(const std::string &path, uint32_t function_count);
 	void drain_unix_events(const std::function<void(uint64_t)> &signal);
 	raven_control *darwin_control() const;

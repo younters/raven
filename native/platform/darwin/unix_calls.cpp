@@ -9,6 +9,8 @@
 
 namespace raven {
 
+constexpr uint64_t raven_memory_detach_host_views = 0x52440001; // 'RD', 1
+
 namespace {
 // Keep these counts in step with the pinned graphics components.
 constexpr uint32_t mtld3d_table_count = 22; // mtld3d v0.15.1
@@ -86,6 +88,24 @@ bool DarwinUnixCalls::dispatch(std::string_view name)
 	if (name != "NtQueryVirtualMemory" && name != "ZwQueryVirtualMemory")
 		return false;
 	const auto args = process.api_arguments(6);
+	// A Raven class: the program's unix library replaced the pages of [BaseAddress, BaseAddress + *Buffer) behind the runtime's back
+	// (MacBox maps them onto Metal buffers with mach_vm_remap), so the controller must stop using its own window on them. Wine has no
+	// such class and refuses it.
+	if (args[2] == raven_memory_detach_host_views) {
+		uint32_t status = 0;
+		if (args[0] != UINT64_MAX)
+			status = 0xc0000008U;
+		else if (args[4] < 8 || !args[3])
+			status = 0xc0000004U;
+		else {
+			uint64_t size = 0;
+			const auto bytes = process.read_memory(args[3], 8);
+			std::memcpy(&size, bytes.data(), 8);
+			process.detach_host_views(args[1], size);
+		}
+		process.return_api(status);
+		return true;
+	}
 	if (args[2] != 1000 && args[2] != 1001)
 		return false;
 	uint32_t status = 0xc0000135U; // STATUS_DLL_NOT_FOUND
